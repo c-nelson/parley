@@ -29,7 +29,8 @@ struct HcClient {
 
     init() {
         let candidates = [
-            "/Users/\(NSUserName())/.local/bin/hc",
+            // The home folder, not /Users/<login>: the two differ when an account is renamed.
+            NSHomeDirectory() + "/.local/bin/hc",
             "/opt/homebrew/bin/hc",
             "/usr/local/bin/hc",
             "hc",
