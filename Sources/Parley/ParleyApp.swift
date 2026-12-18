@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainWatchdog.shared.start()
         AppState.shared?.start()
     }
 }
@@ -135,6 +136,7 @@ private enum StateTone {
 @MainActor
 private struct MenuContent: View {
     @ObservedObject var state: AppState
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -150,6 +152,9 @@ private struct MenuContent: View {
         }
         .padding(14)
         .frame(width: 340)
+        // Report the content's ideal height so the menu window is sized to it
+        // and hangs from the menu bar, instead of floating partway down.
+        .fixedSize(horizontal: false, vertical: true)
         .task {
             await state.refreshTargets()
         }
@@ -431,10 +436,25 @@ private struct MenuContent: View {
         }
     }
 
+    /// Parley is an accessory app (LSUIElement), so the Settings window opens
+    /// behind other apps unless we activate first and raise it afterwards.
+    private func showSettings() {
+        NSApp.activate(ignoringOtherApps: true)
+        openSettings()
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.isVisible && window.canBecomeKey
+                && !(window is NSPanel) {
+                window.makeKeyAndOrderFront(nil)
+                window.orderFrontRegardless()
+            }
+        }
+    }
+
     private var footer: some View {
         HStack(spacing: 12) {
-            SettingsLink {
-                Text("Settings…")
+            Button("Settings…") {
+                showSettings()
             }
             .buttonStyle(.borderless)
             Spacer()

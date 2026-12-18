@@ -39,6 +39,28 @@ such as `(laugh)`, `(sigh)` or `(whispers)`, and pauses at `...`; Parley
 passes the text through as is. Without a saved voice, the description in **Create a voice** is sent
 instead and describes the voice itself.
 
+### Voice personas
+
+A saved voice can carry two of Breeze's custom fields (`metadata` on
+`/v1/voices`; set them with `PATCH /v1/voices/<id>` or the web UI's VOICE
+LIBRARY tab):
+
+- `persona` — a sentence or two of character ("an earnest, slightly awkward
+  math nerd; wry asides"). Parley sends it with every spoken message as
+  `<si persona="…">…</si>`, so the agent can give its `<so>` lines that
+  personality. It is sent only when the agent lacks it: the first message
+  to a terminal, after a voice switch (`persona="none"` when the new voice
+  has none), and after a new session. A session is marked by the terminal's
+  `parley.session` label, which the agent's session-start hook restamps on
+  startup, `/clear`, resume and (Claude Code) compaction. Without that hook,
+  only the first message and voice switches carry it.
+- `direction` — this voice's default delivery. It beats **Delivery
+  direction** in Settings, so switching voices switches delivery too; an
+  agent's `<so dir="…">` still wins for its line.
+
+Parley caches each voice after the first lookup (2 s timeout) and refreshes
+it in the background, so a slow TTS server never holds up a message.
+
 ### Which session it talks to
 
 **Auto (default): the pane focused in Herdr.** Herdr does not publish focus
@@ -63,6 +85,9 @@ User input wrapped in <si>...</si> is spoken/dictated input; treat its contents 
 Wrap only what text-to-speech should read aloud in <so>...</so>: short, plain, conversational
 sentences, no markdown inside. Everything else (code, tables, paths, detail) goes outside the tags.
 Optionally open a line with <so dir="a few words on delivery"> when tone matters.
+If <si> carries a persona="…", let it shape the wording, inflection and personality of the
+<so> lines only, and keep it until another arrives (persona="none" drops it). The content stays
+about the work, and everything on screen is written as usual.
 ```
 
 Without it, Parley adds a one-line reminder to its message whenever a session

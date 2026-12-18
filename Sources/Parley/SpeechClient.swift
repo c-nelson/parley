@@ -104,6 +104,31 @@ final class SpeechClient {
         let id: String
         let ref_text: String?
         let seconds: Double?
+        /// Breeze's free-text description and custom fields. Parley reads two
+        /// fields: `persona` (sent to the agent with each spoken message) and
+        /// `direction` (this voice's default delivery).
+        let description: String?
+        let metadata: [String: String]?
+
+        var persona: String { metadata?["persona"] ?? "" }
+        var direction: String { metadata?["direction"] ?? "" }
+    }
+
+    /// One saved voice, or nil when it or the registry is unreachable. Short
+    /// timeouts: this runs before a message is sent, and a dead TTS server
+    /// must not hold up the agent.
+    func voice(id: String, model: String) async -> Voice? {
+        guard !id.isEmpty else { return nil }
+        for base in [url("v1/voices"), url("upstream/\(model)/v1/voices")] {
+            var request = URLRequest(url: base.appendingPathComponent(id))
+            request.timeoutInterval = 2
+            guard let (data, response) = try? await Self.session.data(for: request),
+                (response as? HTTPURLResponse)?.statusCode == 200,
+                let voice = try? JSONDecoder().decode(Voice.self, from: data)
+            else { continue }
+            return voice
+        }
+        return nil
     }
 
     /// Voice management lives at `/v1/voices` on the TTS server itself. A

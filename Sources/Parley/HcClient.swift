@@ -42,9 +42,42 @@ struct HcClient {
         init(_ description: String) { self.description = description }
     }
 
+    static let callTimeout: TimeInterval = 20
+
     private func run(_ args: [String], stdin: Data? = nil) async throws -> String {
         let hcPath = self.hcPath
-        return try await Task.detached(priority: .userInitiated) {
+        // The pipe reads and the wait block a thread, so they run on a GCD
+        // queue: blocked Swift-concurrency threads would starve the pool that
+        // every other async task in the app shares.
+        return try await withCheckedThrowingContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            DispatchQueue.global(qos: .userInitiated).async {
+                once.resume(with: Result { try Self.runBlocking(hcPath, args, stdin: stdin) })
+            }
+            // The turn moves on even if a grandchild (hc's ssh) keeps the pipe
+            // open after hc itself is stopped; that read then ends on its own.
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.callTimeout + 5) {
+                once.resume(with: .failure(HcError("hc \(args.first ?? "") gave no answer in \(Int(Self.callTimeout)) s")))
+            }
+        }
+    }
+
+    /// Resumes a continuation exactly once, from whichever side finishes first.
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<String, Error>?
+        init(_ continuation: CheckedContinuation<String, Error>) { self.continuation = continuation }
+        func resume(with result: Result<String, Error>) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(with: result)
+        }
+    }
+
+    private static func runBlocking(_ hcPath: String, _ args: [String], stdin: Data?) throws -> String {
+        do {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: hcPath)
             process.arguments = args
@@ -59,18 +92,36 @@ struct HcClient {
             } catch {
                 throw HcError("cannot run \(hcPath): \(error)")
             }
+            // A stalled hc (a slow ssh hop, a wedged herdr) would otherwise hold
+            // its turn forever; every call here is a short request and answer.
+            let deadline = DispatchWorkItem { [process] in
+                if process.isRunning { process.terminate() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + HcClient.callTimeout, execute: deadline)
+            defer { deadline.cancel() }
+            // Read stderr alongside stdout: reading them in turn deadlocks once
+            // hc fills the stderr pipe while stdout is still open.
+            var errData = Data()
+            let errDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                errDone.signal()
+            }
             // `hc connect` answers each request line and exits at EOF.
             if let stdin { inPipe.fileHandleForWriting.write(stdin) }
             try? inPipe.fileHandleForWriting.close()
             let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errDone.wait()
             process.waitUntilExit()
+            if process.terminationReason == .uncaughtSignal {
+                throw HcError("hc \(args.first ?? "") gave no answer in \(Int(HcClient.callTimeout)) s")
+            }
             if process.terminationStatus != 0 {
                 let err = String(data: errData, encoding: .utf8) ?? ""
                 throw HcError("hc \(args.first ?? "") rc=\(process.terminationStatus): \(err.prefix(200))")
             }
             return String(data: outData, encoding: .utf8) ?? ""
-        }.value
+        }
     }
 
     private struct LsResponse: Decodable {
@@ -80,6 +131,7 @@ struct HcClient {
     private struct GetResponse: Decodable {
         let status: StatusBox?
         let turn: Int?
+        let labels: [String: String]?
         struct StatusBox: Decodable { let state: String?; let kind: String? }
     }
 
@@ -90,6 +142,9 @@ struct HcClient {
         /// Why a blocked terminal is blocked: "permission", "question", ...
         let kind: String
         let turn: Int?
+        /// The `parley.session` label, restamped by the agent's session-start
+        /// hook (startup, `/clear`, resume, compaction). nil without the hook.
+        let session: String?
     }
 
     func listTargets() async throws -> [TargetInfo] {
@@ -107,7 +162,8 @@ struct HcClient {
         return Info(
             state: decoded.status?.state ?? "",
             kind: decoded.status?.kind ?? "",
-            turn: decoded.turn
+            turn: decoded.turn,
+            session: decoded.labels?["parley.session"]
         )
     }
 

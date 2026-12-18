@@ -51,6 +51,27 @@ final class AppState: ObservableObject {
         String(text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains).map(Character.init))
     }
 
+    /// Records `block` as spoken and says whether it is new. The screen and the
+    /// hook render the same block a little differently (wrapping, markdown,
+    /// the screen losing a line that scrolled off), so an exact key match
+    /// misses a block that is a fragment of, or a superset of, one already
+    /// spoken. Long blocks that contain or sit inside a spoken one count as
+    /// heard; short ones ("Okay.") are compared exactly so a repeat still works.
+    static func claim(_ block: String, in spoken: inout Set<String>, source: String) -> Bool {
+        let k = key(block)
+        if spoken.contains(k) { return false }
+        let minOverlap = 30
+        if k.count >= minOverlap,
+            let match = spoken.first(where: { $0.count >= minOverlap && ($0.contains(k) || k.contains($0)) })
+        {
+            AppLog.log("\(source) <so> skipped as overlap with a spoken block (\(k.count) vs \(match.count) chars): \(block.prefix(80))")
+            spoken.insert(k)
+            return false
+        }
+        spoken.insert(k)
+        return true
+    }
+
     /// Separates a block's delivery direction from its text inside one
     /// queued string: "\u{2}excited\u{2}We did it."
     static let dirMark = "\u{2}"
@@ -69,6 +90,56 @@ final class AppState: ObservableObject {
 
     static func normalized(_ text: String) -> String {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// The spoken-message envelope. A persona (the selected voice's
+    /// `persona` field) rides along as an attribute so the agent can give its
+    /// `<so>` lines that character; nil leaves it off. An empty persona is
+    /// sent as "none", which tells the agent to drop the previous one.
+    static func spokenMessage(_ text: String, persona: String?) -> String {
+        guard let persona else { return "<si>\(text)</si>" }
+        // An attribute value: one line, no double quotes or angle brackets.
+        let value = normalized(persona)
+            .replacingOccurrences(of: "\"", with: "'")
+            .filter { $0 != "<" && $0 != ">" }
+        return "<si persona=\"\(value.isEmpty ? "none" : value)\">\(text)</si>"
+    }
+
+    /// What each terminal's agent was last told: its session stamp and the
+    /// persona. The persona is sent only when one of them changes, not with
+    /// every message, since the agent keeps it in context until then.
+    private var personaSent: [String: (session: String?, persona: String)] = [:]
+
+    /// The persona to attach to this message, or nil when the agent already has it.
+    private func personaToSend(_ address: String, persona: String, session: String?) -> String? {
+        let sent = personaSent[address]
+        if persona.isEmpty {
+            // Switched to a voice without one: clear it, unless this session never had one.
+            guard let sent, !sent.persona.isEmpty, sent.session == session else { return nil }
+            return ""
+        }
+        if let sent, sent.persona == persona, sent.session == session { return nil }
+        return persona
+    }
+
+    /// Saved voices by id, so a turn does not wait on the TTS server for a
+    /// voice it has already looked up. Refreshed in the background each turn.
+    private var voiceCache: [String: SpeechClient.Voice] = [:]
+
+    private func selectedVoice() async -> SpeechClient.Voice? {
+        let id = settings.ttsVoice
+        guard !id.isEmpty else { return nil }
+        let client = speech
+        let model = settings.ttsModel
+        if let cached = voiceCache[id] {
+            Task { [weak self] in
+                if let fresh = await client.voice(id: id, model: model) { self?.voiceCache[id] = fresh }
+            }
+            return cached
+        }
+        let voice = await client.voice(id: id, model: model)
+        if let voice { voiceCache[id] = voice }
+        return voice
     }
 
     static let protocolHint = "(Spoken via Parley: put the part of your reply to read aloud in <so>…</so> tags, short plain sentences, no markdown; code and detail go outside the tags.)"
@@ -284,6 +355,13 @@ final class AppState: ObservableObject {
         isRecording = false
         let samples = recorder.endTake()
         applyMicWarm()
+        // A tap on a cold mic captures nothing; the server answers an empty
+        // file with HTTP 400, so say so here instead.
+        guard Double(samples.count) >= recorder.inputRate * 0.25 else {
+            AppLog.log("take too short (\(samples.count) samples); not sent")
+            status = "Too short. Hold the key while you talk"
+            return
+        }
         status = "Transcribing…"
         let wav = WavWriter.wav16k(samples: samples, rate: recorder.inputRate)
         let model = settings.asrModel
@@ -379,6 +457,11 @@ final class AppState: ObservableObject {
         if let screen = try? await hc.read(target.address) {
             spokenBlocks.formUnion(Self.extractSpeechOut(screen).map(Self.key))
         }
+        // The seed only covers the wait for this turn's prompt to reach the
+        // screen. Once it is there, the screen holds none of those blocks and
+        // everything read is new, even a line identical to the last reply
+        // ("say that again"), which the seed would otherwise swallow.
+        var previousTurnBlocks = spokenBlocks
         let startTurn = await hc.info(target.address)?.turn
         // A terminal whose agent runs the Parley end-of-turn hook publishes
         // its replies; that is also proof it knows the <so> protocol.
@@ -414,9 +497,15 @@ final class AppState: ObservableObject {
             // voice-replies skill or system append don't pay for it, and
             // agents started before that setup still learn it.
             let knows = knownSpeakers.contains(target.address)
-            let message = knows ? "<si>\(text)</si>" : "<si>\(text)</si> \(Self.protocolHint)"
+            let persona = await selectedVoice()?.persona ?? ""
+            let session = await hc.info(target.address)?.session
+            let attached = personaToSend(target.address, persona: persona, session: session)
+            let envelope = Self.spokenMessage(text, persona: attached)
+            let message = knows ? envelope : "\(envelope) \(Self.protocolHint)"
             if !knows { AppLog.log("adding protocol hint for \(target.address)") }
+            if attached != nil { AppLog.log("sending persona to \(target.address)") }
             try await hc.send(target.address, message)
+            personaSent[target.address] = (session, persona)
         } catch {
             AppLog.log("hc send failed: \(error)")
             status = "Error: \(error)"
@@ -435,7 +524,12 @@ final class AppState: ObservableObject {
         let deadline = sentAt.addingTimeInterval(4 * 60 * 60)
         while Date() < deadline, generation == turnGeneration {
             if let screen = try? await hc.read(target.address) {
-                for block in Self.extractSpeechOut(screen) where spokenBlocks.insert(Self.key(block)).inserted {
+                let onScreen = Self.extractSpeechOut(screen)
+                if !previousTurnBlocks.isEmpty, previousTurnBlocks.isDisjoint(with: onScreen.map(Self.key)) {
+                    spokenBlocks.subtract(previousTurnBlocks)
+                    previousTurnBlocks = []
+                }
+                for block in onScreen where Self.claim(block, in: &spokenBlocks, source: "screen") {
                     AppLog.log("screen <so>: \(block.prefix(80))")
                     heardAny = true
                     rememberSpeaker(target.address)
@@ -451,7 +545,7 @@ final class AppState: ObservableObject {
                 let blocks = reply.blocks.enumerated().map { i, text in
                     Self.directed(Self.normalized(text), i < reply.directions.count ? reply.directions[i] : "")
                 }
-                for block in blocks where spokenBlocks.insert(Self.key(block)).inserted {
+                for block in blocks where Self.claim(block, in: &spokenBlocks, source: "hook") {
                     AppLog.log("hook <so>: \(block.prefix(80))")
                     heardAny = true
                     lastReply += (lastReply.isEmpty ? "" : " ") + Self.splitDirection(block).text
@@ -667,7 +761,8 @@ final class AppState: ObservableObject {
     static func extractSpeechOut(_ screen: String) -> [String] {
         let lines = screen.components(separatedBy: "\n")
         let lastInput = lines.lastIndex { line in
-            guard let r = line.range(of: "<si>") else { return false }
+            // `<si>` or `<si persona="…">`.
+            guard let r = line.range(of: #"<si[\s>]"#, options: .regularExpression) else { return false }
             return isLeadIn(line[..<r.lowerBound])
         }
         let opener = "\u{1}"
@@ -723,11 +818,14 @@ final class AppState: ObservableObject {
                 // With a saved voice, instructions are Breeze's voice direction: the line's
                 // own, else the default. Without one they describe the voice itself (which
                 // then varies sentence to sentence).
+                // A saved voice's own `direction` field beats the global default,
+                // so switching voices switches delivery too.
+                let voiceDirection = self.voiceCache[self.settings.ttsVoice]?.direction ?? ""
                 let voice = SpeechClient.VoiceOptions(
                     model: self.settings.ttsModel, voice: self.settings.ttsVoice,
                     instructions: self.settings.ttsVoice.isEmpty
                         ? self.settings.ttsInstructions
-                        : (direction.isEmpty ? self.settings.ttsDirection : direction)
+                        : [direction, voiceDirection, self.settings.ttsDirection].first { !$0.isEmpty } ?? ""
                 )
                 if !direction.isEmpty { AppLog.log("direction: \(direction)") }
                 do {
