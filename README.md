@@ -127,13 +127,12 @@ the reason is never read aloud), and shows the full
 command and reason in the menu with **Approve** / **Deny** buttons.
 
 The next push-to-talk recording is then an answer, not a message, and is
-never sent to the agent as text. After lowercasing and stripping
-punctuation, only these exact phrases count:
-
-- approve: `approve`, `approved`, `yes approve`, `i approve`
-- deny: `deny`, `denied`, `no`, `reject`, `cancel`
-
-Anything else prompts "Say approve or deny" and Parley keeps waiting.
+never sent to the agent as text. Matching is by keyword, not exact phrase:
+approve words (`approve`, `approved`) count only when nothing denies or
+negates them, and deny words (`deny`, `denied`, `no`, `reject`, `cancel`)
+count only when no approve word is present; Parley's own "Approve or
+deny?" echoing back through the microphone is ignored. Anything ambiguous
+prompts "Say approve or deny" and Parley keeps waiting.
 The answer is sent as keystrokes (`hc keys`): approve presses `enter`
 for pi (its dialog defaults to Yes) or `1` for Claude; deny presses
 `escape` for both. The turn then continues and its reply is spoken as
@@ -143,7 +142,11 @@ the waiting state silently.
 **Allow spoken approval** (Settings → General, on by default) gates
 spoken approval only: when off, a spoken "approve" is refused with
 "Approve with the button in the menu", a spoken "deny" still works,
-and the buttons always work.
+and the buttons always work. Destructive asks (delete, destroy, stop a
+guest, take down a stack, …) always need the button, even when spoken
+approval is on. Before sending the answer keys, Parley re-checks the
+terminal is still blocked on the same prompt, so an answer given at the
+terminal first never gets keystrokes sent into the agent's prompt.
 
 A hook publishes the prompt as a herdr-core document named
 `parley-ask-<terminal>` on the agent's machine, read with `doc.get`
@@ -163,6 +166,7 @@ ask whose `id` Parley has already handled is ignored.
 | Microphone | recording | always |
 | Local Network | reaching a speech server on your LAN | first request (the first call fails while the prompt is open) |
 | Accessibility | only for a **lone-modifier** hotkey such as Right ⌃ | key combos use Carbon hot keys and need nothing |
+| Input Monitoring | Escape to cancel a take | key-down events are withheld from taps and monitors without it, even with Accessibility granted |
 
 The orange microphone indicator in the menu bar is macOS's, shown whenever
 the mic is open. **Keep mic open** controls that: *While Herdr is in front*

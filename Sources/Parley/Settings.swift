@@ -6,10 +6,26 @@ import Foundation
 final class AppSettings: ObservableObject {
     private let defaults = UserDefaults.standard
 
-    /// Base URL of an OpenAI-compatible speech server
-    /// (`/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/models`).
-    @Published var speechURL: String {
-        didSet { defaults.set(speechURL, forKey: "speechURL") }
+    /// Base URL of the OpenAI-compatible transcription server
+    /// (`/v1/audio/transcriptions`, `/v1/models`).
+    @Published var asrURL: String {
+        didSet { defaults.set(asrURL, forKey: "asrURL") }
+    }
+
+    /// Base URL of the OpenAI-compatible synthesis server
+    /// (`/v1/audio/speech`, `/v1/models`).
+    @Published var ttsURL: String {
+        didSet { defaults.set(ttsURL, forKey: "ttsURL") }
+    }
+
+    /// Transcription language sent with each request ("en" default).
+    @Published var asrLanguage: String {
+        didSet { defaults.set(asrLanguage, forKey: "asrLanguage") }
+    }
+
+    /// Context hint sent as the transcription `prompt` field; empty omits it.
+    @Published var asrPrompt: String {
+        didSet { defaults.set(asrPrompt, forKey: "asrPrompt") }
     }
 
     @Published var asrModel: String {
@@ -86,7 +102,12 @@ final class AppSettings: ObservableObject {
     }
 
     init() {
-        speechURL = defaults.string(forKey: "speechURL") ?? Self.defaultSpeechURL
+        // Migration: one speech URL served both roles until the split.
+        let legacy = defaults.string(forKey: "speechURL") ?? Self.defaultSpeechURL
+        asrURL = defaults.string(forKey: "asrURL") ?? legacy
+        ttsURL = defaults.string(forKey: "ttsURL") ?? legacy
+        asrLanguage = defaults.string(forKey: "asrLanguage") ?? "en"
+        asrPrompt = defaults.string(forKey: "asrPrompt") ?? ""
         asrModel = defaults.string(forKey: "asrModel") ?? "cohere-asr"
         ttsModel = defaults.string(forKey: "ttsModel") ?? "breeze-tts"
         targetAddress = defaults.string(forKey: "targetAddress") ?? ""
@@ -114,8 +135,8 @@ final class AppSettings: ObservableObject {
 
     static let defaultSpeechURL = "http://localhost:8080"
 
-    var speechBaseURL: URL {
-        let trimmed = speechURL.trimmingCharacters(in: .whitespaces)
+    private func baseURL(for raw: String) -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
         if let url = URL(string: trimmed), let scheme = url.scheme,
             scheme == "http" || scheme == "https", url.host != nil
         {
@@ -123,6 +144,9 @@ final class AppSettings: ObservableObject {
         }
         return URL(string: Self.defaultSpeechURL)!
     }
+
+    var asrBaseURL: URL { baseURL(for: asrURL) }
+    var ttsBaseURL: URL { baseURL(for: ttsURL) }
 
     var hotkeyModifiersSet: NSEvent.ModifierFlags {
         NSEvent.ModifierFlags(rawValue: UInt(hotkeyModifiers))

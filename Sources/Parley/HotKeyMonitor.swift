@@ -1,5 +1,6 @@
 import ApplicationServices
 import AppKit
+import IOKit
 import Carbon.HIToolbox
 import Foundation
 
@@ -16,12 +17,17 @@ import Foundation
 final class HotKeyMonitor {
     var onDown: (() -> Void)?
     var onUp: (() -> Void)?
+    /// Escape key pressed anywhere (53). The owner decides what it means;
+    /// AppState uses it to cancel a take in progress.
+    var onEscape: (() -> Void)?
 
     private var spec = HotkeySpec(keyCode: 49, modifiers: .option, isModifierKey: false, modifierFlag: [])
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private var flagsMonitor: Any?
     private var localFlagsMonitor: Any?
+    private var escapeGlobalMonitor: Any?
+    private var escapeLocalMonitor: Any?
     private var modifierWasDown = false
     private var eventTap: CFMachPort?
     private var tapSource: CFRunLoopSource?
@@ -30,7 +36,6 @@ final class HotKeyMonitor {
     /// The poll repairs edges only once it has seen the key held while an
     /// event said so too: if macOS hides other apps' key state from it, it
     /// would read "released" all the time and cut every take short.
-    private var pollSeesKey = false
     /// Consecutive polls that disagreed with the last edge.
     private var pollDisagreements = 0
     /// macOS's prompt once per launch, not on every restart of the monitor.
@@ -39,6 +44,12 @@ final class HotKeyMonitor {
 
     /// Accessibility is only needed for lone-modifier hotkeys.
     var isTrusted: Bool { AXIsProcessTrusted() }
+
+    /// Key-down events (Escape cancel) are withheld from taps and global
+    /// monitors without Input Monitoring, even when Accessibility is granted.
+    var inputMonitoringGranted: Bool {
+        IOHIDCheckAccess(IOHIDRequestType(rawValue: 1)).rawValue == 0 // listenEvent / granted
+    }
     var needsAccessibility: Bool { spec.isModifierKey && !isTrusted }
 
     func configure(spec: HotkeySpec) {
@@ -54,6 +65,7 @@ final class HotKeyMonitor {
             startModifierMonitor()
         } else {
             registerCombo()
+            startEscapeMonitors()
         }
     }
 
@@ -67,6 +79,8 @@ final class HotKeyMonitor {
         if let handlerRef { RemoveEventHandler(handlerRef) }
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor) }
         if let localFlagsMonitor { NSEvent.removeMonitor(localFlagsMonitor) }
+        if let escapeGlobalMonitor { NSEvent.removeMonitor(escapeGlobalMonitor) }
+        if let escapeLocalMonitor { NSEvent.removeMonitor(escapeLocalMonitor) }
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
             CFMachPortInvalidate(eventTap)
@@ -78,6 +92,8 @@ final class HotKeyMonitor {
         handlerRef = nil
         flagsMonitor = nil
         localFlagsMonitor = nil
+        escapeGlobalMonitor = nil
+        escapeLocalMonitor = nil
         eventTap = nil
         tapSource = nil
         pollTimer = nil
@@ -139,6 +155,11 @@ final class HotKeyMonitor {
                 }
             }
         }
+        // Escape monitors always, even with the event tap: macOS disables
+        // the tap repeatedly ("off without notice" in the log), and Escape
+        // key-downs arriving in those windows are lost. A duplicate firing
+        // is harmless — cancelTake no-ops when not recording.
+        startEscapeMonitors()
         if startEventTap() {
             AppLog.log("hotkey: watching \(spec.keyCode) with an event tap")
         } else {
@@ -157,14 +178,35 @@ final class HotKeyMonitor {
                 return event
             }
         }
+        // Seed from the live state: a key held when monitoring starts is
+        // not a press (pollModifier would otherwise repair it as one).
+        modifierWasDown = isHeld(CGEventSource.flagsState(.combinedSessionState).rawValue)
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollModifier() }
         }
     }
 
-    /// A listen-only session tap for flagsChanged. Nil without Accessibility.
+    /// NSEvent fallback for Escape: global monitors need Accessibility
+    /// (nil without it), the local one covers Parley's own windows.
+    private func startEscapeMonitors() {
+        escapeGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.keyCode == 53 { self?.onEscape?() }
+            }
+        }
+        escapeLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.keyCode == 53 { self?.onEscape?() }
+            }
+            return event
+        }
+    }
+
+    /// A listen-only session tap for flagsChanged and Escape keyDown.
+    /// Nil without Accessibility.
     private func startEventTap() -> Bool {
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+            | CGEventMask(1 << CGEventType.keyDown.rawValue)
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
             eventsOfInterest: mask,
@@ -178,6 +220,10 @@ final class HotKeyMonitor {
                     } else if type == .flagsChanged {
                         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                         monitor.modifierChanged(keyCode: keyCode, rawFlags: event.flags.rawValue, source: "event")
+                    } else if type == .keyDown,
+                        UInt16(event.getIntegerValueField(.keyboardEventKeycode)) == 53
+                    {
+                        monitor.onEscape?()
                     }
                 }
                 return Unmanaged.passUnretained(event)
@@ -247,8 +293,11 @@ final class HotKeyMonitor {
     private func pollModifier() {
         checkTapEnabled()
         let held = isHeld(CGEventSource.flagsState(.combinedSessionState).rawValue)
-        if held && modifierWasDown { pollSeesKey = true }
-        guard pollSeesKey, held != modifierWasDown else {
+        // No pollSeesKey gate: macOS disables the tap repeatedly, and a press
+        // that lands in an outage must still be repaired. A key already held
+        // when the monitor starts is absorbed by the live-state seed in
+        // startModifierMonitor, so this cannot fire for a held-at-launch key.
+        guard held != modifierWasDown else {
             pollDisagreements = 0
             return
         }
@@ -331,6 +380,11 @@ final class HotKeyMonitor {
 
     static func openAccessibilitySettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+        NSWorkspace.shared.open(url)
+    }
+
+    static func openInputMonitoringSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!
         NSWorkspace.shared.open(url)
     }
 }

@@ -1,4 +1,5 @@
-// Run on a Mac: swiftc -o /tmp/answer-test Sources/Parley/SpokenAnswer.swift tests/spoken-answer/main.swift && /tmp/answer-test
+// Run on a Mac via scripts/run-tests.sh (compiles this with Sources/Parley/SpokenAnswer.swift).
+import Foundation
 let cases: [(String, SpokenAnswer?)] = [
     ("Approve it.", .approve), ("Approve or deny? Approve.", .approve), ("Or deny? Approve.", nil),
     ("Deny. Deny.", .deny), ("Approve.", .approve), ("Yes.", nil), ("No.", .deny),
@@ -11,3 +12,4 @@ for (text, want) in cases {
     if got != want { failed += 1; print("FAIL \(text): got \(String(describing: got)) want \(String(describing: want))") }
 }
 print(failed == 0 ? "all \(cases.count) passed" : "\(failed) failed")
+if failed > 0 { exit(1) }

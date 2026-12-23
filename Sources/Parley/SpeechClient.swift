@@ -2,7 +2,30 @@ import Foundation
 
 struct SpeechError: Error, CustomStringConvertible {
     let description: String
-    init(_ message: String) { description = message }
+    /// HTTP status, or -1 for a transport failure (retryable).
+    let code: Int
+    init(_ message: String, code: Int = -1) {
+        description = message
+        self.code = code
+    }
+}
+
+/// Transient failures worth one retry: transport errors, 429, and 5xx.
+/// Permanent 4xx answers are not retried.
+func isTransient(_ error: Error) -> Bool {
+    guard let speech = error as? SpeechError else { return true }
+    return speech.code < 0 || speech.code == 429 || speech.code >= 500
+}
+
+/// One retry after a short delay on transient errors.
+func withRetry<T>(_ body: () async throws -> T) async throws -> T {
+    do {
+        return try await body()
+    } catch {
+        guard isTransient(error) else { throw error }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        return try await body()
+    }
 }
 
 /// The configured OpenAI-compatible speech server, called directly: no
@@ -25,14 +48,15 @@ final class SpeechClient {
         return URLSession(configuration: config)
     }()
 
-    func transcribe(wav: Data, model: String) async throws -> String {
+    func transcribe(wav: Data, model: String, language: String = "en", prompt: String = "") async throws -> String {
         let boundary = "Parley-\(UUID().uuidString)"
         var body = Data()
         func field(_ name: String, _ value: String) {
             body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n".utf8))
         }
         field("model", model)
-        field("language", "en")
+        if !language.isEmpty { field("language", language) }
+        if !prompt.isEmpty { field("prompt", prompt) }
         body.append(Data(
             "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n".utf8
         ))
@@ -43,13 +67,15 @@ final class SpeechClient {
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let (data, response) = try await Self.session.data(for: request)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-        guard code == 200 else {
-            throw SpeechError("transcribe: HTTP \(code) \(String(data: data, encoding: .utf8)?.prefix(200) ?? "")")
+        return try await withRetry {
+            let (data, response) = try await Self.session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            guard code == 200 else {
+                throw SpeechError("transcribe: HTTP \(code) \(String(data: data, encoding: .utf8)?.prefix(200) ?? "")", code: code)
+            }
+            let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return (object?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (object?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     struct VoiceOptions {
@@ -76,26 +102,41 @@ final class SpeechClient {
         if !options.instructions.isEmpty { payload["instructions"] = options.instructions }
         if let seed = options.seed { payload["seed"] = seed }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (bytes, response) = try await Self.session.bytes(for: request)
-        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-        guard code == 200 else {
-            throw SpeechError("tts: HTTP \(code)")
-        }
-        var header = WavHeaderParser()
-        var pending = Data()
-        pending.reserveCapacity(8192)
-        for try await byte in bytes {
-            if !header.done {
-                if let rate = try header.feed(byte) { onFormat(rate) }
-                continue
+        // Retry once, but only before any audio has been handed over:
+        // re-requesting mid-stream would repeat what was already played.
+        var delivered = false
+        for attempt in 0..<2 {
+            do {
+                let (bytes, response) = try await Self.session.bytes(for: request)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                guard code == 200 else {
+                    throw SpeechError("tts: HTTP \(code)", code: code)
+                }
+                var header = WavHeaderParser()
+                var pending = Data()
+                pending.reserveCapacity(8192)
+                for try await byte in bytes {
+                    if !header.done {
+                        if let rate = try header.feed(byte) { onFormat(rate) }
+                        continue
+                    }
+                    pending.append(byte)
+                    if pending.count >= 8192 {
+                        delivered = true
+                        onPCM(pending)
+                        pending = Data()
+                    }
+                }
+                if !pending.isEmpty {
+                    delivered = true
+                    onPCM(pending)
+                }
+                return
+            } catch {
+                guard attempt == 0, !delivered, isTransient(error) else { throw error }
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
-            pending.append(byte)
-            if pending.count >= 8192 {
-                onPCM(pending)
-                pending = Data()
-            }
         }
-        if !pending.isEmpty { onPCM(pending) }
     }
 
     /// A saved voice: a short reference clip the server conditions on, so

@@ -67,24 +67,26 @@ final class ModelCatalog: ObservableObject {
         voices = supportsVoices ? await client.voices(model: model) : []
     }
 
-    /// Server URL the current list came from; empty means "never fetched".
-    private var loadedURL = ""
+    /// Models fetched per server URL; `models` is their union, so the ASR
+    /// and TTS pickers both work when the roles live on different servers.
+    private var fetched: [String: [String]] = [:]
 
     /// Fetches the list once per server URL; `force` re-fetches on demand
     /// (Refresh button, or after the URL was edited).
     func load(baseURL: URL, force: Bool = false) async {
         let key = baseURL.absoluteString
-        if !force, key == loadedURL { return }
+        if !force, fetched[key] != nil { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            models = try await SpeechClient(baseURL: baseURL).models()
-            AppLog.log("model list from \(key): \(models.count)")
+            let list = try await SpeechClient(baseURL: baseURL).models()
+            fetched[key] = list
+            AppLog.log("model list from \(key): \(list.count)")
         } catch {
-            models = []
+            fetched[key] = []
             AppLog.log("model list from \(key) failed: \(error)")
         }
-        loadedURL = key
+        models = Array(Set(fetched.values.flatMap { $0 })).sorted()
     }
 
     /// The Test button: says whether the server answers and how many models
@@ -94,8 +96,8 @@ final class ModelCatalog: ObservableObject {
         defer { isLoading = false }
         do {
             let list = try await SpeechClient(baseURL: baseURL).models()
-            models = list
-            loadedURL = baseURL.absoluteString
+            fetched[baseURL.absoluteString] = list
+            models = Array(Set(fetched.values.flatMap { $0 })).sorted()
             testFailed = false
             testMessage = "Connected — \(list.count) model\(list.count == 1 ? "" : "s")"
             AppLog.log("model test from \(baseURL.absoluteString): \(list.count)")

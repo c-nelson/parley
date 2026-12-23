@@ -17,10 +17,23 @@ final class AppState: ObservableObject {
     @Published private(set) var lastReply: String = ""
     @Published private(set) var isRecording: Bool = false
     @Published private(set) var isBusy: Bool = false
+    @Published private(set) var history: [HistoryEntry] = []
 
     /// A permission prompt the agent is blocked on, waiting for an answer
     /// (voice or the menu buttons). nil when no prompt is waiting.
     @Published private(set) var pendingAsk: PendingAsk?
+
+    /// A question the agent is blocked on, waiting for a spoken answer.
+    /// Mutually exclusive with `pendingAsk`.
+    @Published private(set) var pendingQuestion: PendingQuestion?
+
+    struct PendingQuestion: Identifiable {
+        let id: String
+        let address: String
+        let harness: String
+        let question: String
+        let options: [(label: String, description: String)]
+    }
 
     struct PendingAsk: Identifiable {
         let id: String
@@ -29,11 +42,14 @@ final class AppState: ObservableObject {
         let tool: String
         let command: String
         let reason: String
+        /// The hook's plain summary, for the destructive check; may be empty.
+        let summary: String
     }
 
     private let recorder = Recorder()
     private let player = Player()
     private let hc = HcClient()
+    private let historyStore = HistoryStore()
     private var currentTargetAddress: String?
     private var focusAtKeyDown: String?
     /// Terminals known to reply with <so> tags (seen doing it, or running
@@ -147,6 +163,7 @@ final class AppState: ObservableObject {
     /// Ids of permission asks already presented in this run; a repeat poll
     /// seeing the same ask doc must not speak it again.
     private var handledAskIDs = Set<String>()
+    private var handledQuestionIDs = Set<String>()
     private var answerInFlight = false
     /// An answer was just sent for a prompt; the agent may need a few
     /// seconds to leave `blocked`, so the poll loop waits longer before
@@ -159,6 +176,7 @@ final class AppState: ObservableObject {
 
     init() {
         AppState.shared = self
+        history = historyStore.all
     }
 
     var iconName: String {
@@ -176,8 +194,13 @@ final class AppState: ObservableObject {
         return settings.targetAddress
     }
 
+    /// Synthesis (TTS) client; transcription goes through `asr`.
     private var speech: SpeechClient {
-        SpeechClient(baseURL: settings.speechBaseURL)
+        SpeechClient(baseURL: settings.ttsBaseURL)
+    }
+
+    private var asr: SpeechClient {
+        SpeechClient(baseURL: settings.asrBaseURL)
     }
 
     private func applyHotkeySpec() {
@@ -193,19 +216,24 @@ final class AppState: ObservableObject {
         applyHotkeySpec()
         hotkeys.onDown = { [weak self] in self?.hotkeyDown() }
         hotkeys.onUp = { [weak self] in self?.hotkeyUp() }
+        hotkeys.onEscape = { [weak self] in self?.cancelTake() }
         hotkeys.start()
         AppLog.log("hotkey trusted: \(hotkeys.isTrusted) spec: \(settings.hotkeyDisplay) hold: \(settings.holdToTalk)")
 
         settings.$hotkeyKeyCode
+            .dropFirst() // the initial value is already applied by start()
             .sink { [weak self] _ in self?.applyHotkeySpec() }
             .store(in: &cancellables)
         settings.$hotkeyModifiers
+            .dropFirst() // the initial value is already applied by start()
             .sink { [weak self] _ in self?.applyHotkeySpec() }
             .store(in: &cancellables)
         settings.$hotkeyIsModifierKey
+            .dropFirst() // the initial value is already applied by start()
             .sink { [weak self] _ in self?.applyHotkeySpec() }
             .store(in: &cancellables)
         settings.$hotkeyModifierFlagRaw
+            .dropFirst() // the initial value is already applied by start()
             .sink { [weak self] _ in self?.applyHotkeySpec() }
             .store(in: &cancellables)
 
@@ -315,12 +343,23 @@ final class AppState: ObservableObject {
         endRecording()
     }
 
+    /// Escape mid-take: discard the samples without transcribing, in both
+    /// hotkey modes. The next press starts a fresh take.
+    func cancelTake() {
+        guard isRecording else { return }
+        isRecording = false
+        _ = recorder.endTake()
+        applyMicWarm()
+        status = "Ready"
+        AppLog.log("take cancelled with Escape; not transcribed")
+    }
+
     func beginRecording() {
         // Talking over a running turn must not stop the agent: silence any
         // speech and stop following that turn, then record. The new message
         // reaches the agent as a normal queued prompt.
-        if pendingAsk != nil {
-            // The next recording answers the permission prompt; it is not a
+        if pendingAsk != nil || pendingQuestion != nil {
+            // The next recording answers the pending prompt; it is not a
             // message to talk over the turn with. Quiet the prompt speech
             // but keep following the turn, so the reply still arrives
             // after the answer is sent.
@@ -363,12 +402,12 @@ final class AppState: ObservableObject {
             return
         }
         status = "Transcribing…"
-        let wav = WavWriter.wav16k(samples: samples, rate: recorder.inputRate)
+        let rate = recorder.inputRate
         let model = settings.asrModel
         Task { [weak self] in
             guard let self else { return }
             do {
-                let text = try await self.speech.transcribe(wav: wav, model: model)
+                let text = try await self.transcribeTake(samples: samples, rate: rate, model: model)
                 AppLog.log("transcript: \(text)")
                 ModelRole.record(model, .speechToText)
                 self.lastTranscript = text
@@ -376,6 +415,16 @@ final class AppState: ObservableObject {
                     // While a permission prompt waits, a recording is an
                     // answer to it — it must never reach the agent as text.
                     await self.handleSpokenAnswer(text)
+                    return
+                }
+                if self.pendingQuestion != nil {
+                    // While a question waits, a recording is the answer.
+                    await self.handleSpokenQuestionAnswer(text)
+                    return
+                }
+                if CancelPhrase.isCancel(text) {
+                    AppLog.log("cancel phrase discarded: \(text)")
+                    self.status = "Discarded"
                     return
                 }
                 if text.isEmpty {
@@ -388,6 +437,38 @@ final class AppState: ObservableObject {
                 self.status = "STT error: \(error)"
             }
         }
+    }
+
+    /// Transcribes a take in ≤30 s chunks, in order. Each chunk is
+    /// retried once on a transient failure; a chunk that fails twice
+    /// aborts the take (naming the chunk) and sends no partial transcript.
+    private func transcribeTake(samples: [Float], rate: Double, model: String) async throws -> String {
+        let chunks = TakeChunker.split(samples, rate: rate)
+        guard !chunks.isEmpty else { throw SpeechError("empty take") }
+        var parts: [String] = []
+        for (index, chunk) in chunks.enumerated() {
+            let wav = WavWriter.wav16k(samples: chunk, rate: rate)
+            var attempt = 0
+            while true {
+                attempt += 1
+                do {
+                    let text = try await asr.transcribe(
+                        wav: wav, model: model,
+                        language: settings.asrLanguage, prompt: settings.asrPrompt)
+                    if !text.isEmpty { parts.append(text) }
+                    break
+                } catch {
+                    if attempt == 1, isTransient(error) {
+                        AppLog.log("transcribe chunk \(index + 1)/\(chunks.count) transient failure, retrying: \(error)")
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        continue
+                    }
+                    if chunks.count == 1 { throw error }
+                    throw SpeechError("chunk \(index + 1) of \(chunks.count) failed: \(error)")
+                }
+            }
+        }
+        return parts.joined(separator: " ")
     }
 
     /// Stops playback and stops following the current turn; the agent runs on.
@@ -404,6 +485,10 @@ final class AppState: ObservableObject {
             handledAskIDs.remove(ask.id)
             pendingAsk = nil
         }
+        if let question = pendingQuestion {
+            handledQuestionIDs.remove(question.id)
+            pendingQuestion = nil
+        }
         answerInFlight = false
         awaitingUnblock = false
         AppLog.log("silenced (agent keeps working)")
@@ -418,6 +503,7 @@ final class AppState: ObservableObject {
         isBusy = false
         status = "Interrupted"
         pendingAsk = nil
+        pendingQuestion = nil
         answerInFlight = false
         awaitingUnblock = false
         AppLog.log("interrupted by hotkey")
@@ -470,6 +556,7 @@ final class AppState: ObservableObject {
         // stale one read while the pane is blocked on something else (a question, say) would put
         // an old command in front of the user and send "approve" keys to the wrong dialog.
         let startAskVersion = await hc.publishedAsk(target.address)?.version ?? 0
+        let startQuestionVersion = await hc.publishedQuestion(target.address)?.version ?? 0
         if (startReply?.version ?? 0) > 0 { rememberSpeaker(target.address) }
         // The pane is already stopped on a permission prompt (Parley was not
         // following that turn, or stopped following it): what was said is the
@@ -488,6 +575,19 @@ final class AppState: ObservableObject {
                 return
             }
             // Answered: follow the rest of the original voice turn.
+            adopted = true
+            turnPrompt = startReply?.prompt ?? text
+        } else if pendingQuestion == nil, let now = await hc.info(target.address),
+            now.state == "blocked", now.kind == "question"
+        {
+            adoptQuestion(await hc.publishedQuestion(target.address), target: target)
+            await handleSpokenQuestionAnswer(text)
+            if pendingQuestion != nil {
+                // Not answered (empty take): stay waiting; next recording answers.
+                isBusy = false
+                currentTargetAddress = nil
+                return
+            }
             adopted = true
             turnPrompt = startReply?.prompt ?? text
         }
@@ -515,15 +615,32 @@ final class AppState: ObservableObject {
         } }
 
         var heardAny = false
+        var spokenTexts: [String] = []
         var started = false
         var pendingFinish = false
         var blockedPolls = 0
+        // Screen reads are throttled: a terminal with a hook publishes
+        // replies itself, so its screen only needs the seed and the final
+        // drain; others are re-read on state/turn changes or every 2 s.
+        let hookOnly = (startReply?.version ?? 0) > 0
+        var lastInfoState: String?
+        var lastInfoTurn: Int?
+        var lastScreenState: String?
+        var lastScreenTurn: Int?
+        var lastScreenReadAt: Date?
         let sentAt = Date()
         // Agent turns run long (a 20-minute turn is ordinary); the cap only stops a
         // forgotten follow. Talking over the turn or a new turn ends it sooner.
         let deadline = sentAt.addingTimeInterval(4 * 60 * 60)
         while Date() < deadline, generation == turnGeneration {
-            if let screen = try? await hc.read(target.address) {
+            let wantScreen = pendingFinish
+                || (!hookOnly && (lastScreenReadAt == nil
+                    || lastScreenState != lastInfoState || lastScreenTurn != lastInfoTurn
+                    || Date().timeIntervalSince(lastScreenReadAt!) >= 2))
+            if wantScreen, let screen = try? await hc.read(target.address) {
+                lastScreenState = lastInfoState
+                lastScreenTurn = lastInfoTurn
+                lastScreenReadAt = Date()
                 let onScreen = Self.extractSpeechOut(screen)
                 if !previousTurnBlocks.isEmpty, previousTurnBlocks.isDisjoint(with: onScreen.map(Self.key)) {
                     spokenBlocks.subtract(previousTurnBlocks)
@@ -534,6 +651,7 @@ final class AppState: ObservableObject {
                     heardAny = true
                     rememberSpeaker(target.address)
                     lastReply += (lastReply.isEmpty ? "" : " ") + Self.splitDirection(block).text
+                    spokenTexts.append(block)
                     enqueueSpeak(block)
                 }
             }
@@ -549,6 +667,7 @@ final class AppState: ObservableObject {
                     AppLog.log("hook <so>: \(block.prefix(80))")
                     heardAny = true
                     lastReply += (lastReply.isEmpty ? "" : " ") + Self.splitDirection(block).text
+                    spokenTexts.append(block)
                     enqueueSpeak(block)
                 }
                 if reply.done {
@@ -577,11 +696,20 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 500_000_000)
             let info = await hc.info(target.address)
             let state = info?.state ?? ""
+            lastInfoState = state
+            lastInfoTurn = info?.turn
             if state == "blocked" {
                 started = true
-                if pendingAsk != nil {
+                if pendingAsk != nil || pendingQuestion != nil {
                     // Waiting for an answer (by voice or the menu buttons);
                     // the loop keeps polling so the turn resumes afterwards.
+                } else if info?.kind == "question",
+                    let question = await hc.publishedQuestion(target.address),
+                    question.version > startQuestionVersion, !question.id.isEmpty,
+                    !handledQuestionIDs.contains(question.id)
+                {
+                    presentQuestion(question, address: target.address)
+                    blockedPolls = 0
                 } else if let ask = await hc.publishedAsk(target.address),
                     ask.version > startAskVersion, !ask.id.isEmpty, !handledAskIDs.contains(ask.id)
                 {
@@ -608,6 +736,10 @@ final class AppState: ObservableObject {
                     AppLog.log("approval on \(target.address) resolved at the terminal (state \(state))")
                     pendingAsk = nil
                 }
+                if !state.isEmpty, pendingQuestion != nil {
+                    AppLog.log("question on \(target.address) resolved at the terminal (state \(state))")
+                    pendingQuestion = nil
+                }
             }
             if state == "working" { started = true }
             if let now = info?.turn, let startTurn, now > startTurn { started = true }
@@ -625,6 +757,9 @@ final class AppState: ObservableObject {
         isBusy = false
         if generation == turnGeneration {
             if pendingAsk?.address == target.address { pendingAsk = nil }
+            if pendingQuestion?.address == target.address { pendingQuestion = nil }
+            historyStore.record(target: target.address, prompt: turnPrompt, reply: lastReply, spokenBlocks: spokenTexts)
+            history = historyStore.all
             status = !heardAny
                 ? "No <so> reply heard — that session may need a restart to load the voice skill"
                 : "Ready"
@@ -645,9 +780,66 @@ final class AppState: ObservableObject {
         handledAskIDs.insert(id)
         pendingAsk = PendingAsk(
             id: id, address: target.address, harness: harness, tool: "bash",
-            command: fresh ? ask!.command : "", reason: fresh ? ask!.reason : ""
+            command: fresh ? ask!.command : "", reason: fresh ? ask!.reason : "",
+            summary: fresh ? ask!.summary : ""
         )
         AppLog.log("adopted permission prompt on \(target.address) (\(harness))")
+    }
+
+    /// A question Parley did not see appear: take it over without speaking
+    /// it, so a recording can answer it. A stale doc is not trusted for
+    /// the question text, mirroring adoptAsk.
+    private func adoptQuestion(_ question: HcClient.PublishedQuestion?, target: TargetInfo) {
+        let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+        let fresh = question.map { !$0.id.isEmpty && nowMs - $0.updatedMs < 10 * 60 * 1000 } ?? false
+        let id = fresh ? question!.id : "adopted-\(nowMs)"
+        handledQuestionIDs.insert(id)
+        pendingQuestion = PendingQuestion(
+            id: id, address: target.address,
+            harness: fresh ? question!.harness : (target.agent.hasPrefix("claude") ? "claude" : "pi"),
+            question: fresh ? question!.question : "", options: fresh ? question!.options : []
+        )
+        AppLog.log("adopted question on \(target.address)")
+    }
+
+    /// A question appeared: remember it and speak it, options included.
+    private func presentQuestion(_ question: HcClient.PublishedQuestion, address: String) {
+        handledQuestionIDs.insert(question.id)
+        pendingQuestion = PendingQuestion(
+            id: question.id, address: address, harness: question.harness,
+            question: question.question, options: question.options
+        )
+        AppLog.log("question \(question.id) on \(address): \(question.question.prefix(80))")
+        var spoken = question.question
+        if !question.options.isEmpty {
+            spoken += ". Options: " + question.options.map { $0.label }.joined(separator: ", ")
+        }
+        enqueueSpeak(spoken)
+    }
+
+    /// A recording made while a question waits: the answer, sent as text
+    /// plus Enter to the dialog. An empty take keeps waiting.
+    private func handleSpokenQuestionAnswer(_ text: String) async {
+        guard let question = pendingQuestion else {
+            // Resolved at the terminal while this was transcribed.
+            if !text.isEmpty { await runTurn(text) }
+            return
+        }
+        guard !text.isEmpty else {
+            status = "Didn't catch that"
+            return
+        }
+        do {
+            try await hc.send(question.address, text)
+            try await hc.keys(question.address, ["enter"])
+            AppLog.log("question answered on \(question.address)")
+            if pendingQuestion?.id == question.id { pendingQuestion = nil }
+            awaitingUnblock = true
+            status = "Answered"
+        } catch {
+            AppLog.log("question answer failed: \(error)")
+            status = "Couldn't send that answer — try again"
+        }
     }
 
     /// A permission prompt appeared: remember it, show it in the menu and
@@ -656,7 +848,7 @@ final class AppState: ObservableObject {
         handledAskIDs.insert(ask.id)
         pendingAsk = PendingAsk(
             id: ask.id, address: address, harness: ask.harness,
-            tool: ask.tool, command: ask.command, reason: ask.reason
+            tool: ask.tool, command: ask.command, reason: ask.reason, summary: ask.summary
         )
         let agent: String
         switch ask.harness {
@@ -709,10 +901,15 @@ final class AppState: ObservableObject {
         }
         switch SpokenAnswer.classify(text) {
         case .some(.approve):
-            if settings.allowSpokenApproval {
+            // Destructive asks always need the button, even when spoken
+            // approval is on; a misheard "approve" must not destroy anything.
+            if settings.allowSpokenApproval,
+                let ask = pendingAsk,
+                !Destructive.isDestructive(summary: ask.summary, command: ask.command)
+            {
                 await answerPending(approved: true)
             } else {
-                AppLog.log("spoken approval refused (Allow spoken approval is off)")
+                AppLog.log("spoken approval refused (setting off or destructive ask)")
                 enqueueSpeak("Approve with the button in the menu")
             }
         case .some(.deny):
@@ -720,6 +917,22 @@ final class AppState: ObservableObject {
         case nil:
             enqueueSpeak("Say approve or deny")
         }
+    }
+
+    /// Re-speaks a history entry's stored spoken blocks as they were heard.
+    func rehear(_ entry: HistoryEntry) {
+        let blocks = entry.spokenBlocks.isEmpty && !entry.reply.isEmpty ? [entry.reply] : entry.spokenBlocks
+        guard !blocks.isEmpty else { return }
+        for block in blocks { enqueueSpeak(block) }
+        AppLog.log("re-hearing history entry for \(entry.target)")
+    }
+
+    /// Re-runs a history entry's prompt as a new turn against its target.
+    func resend(_ entry: HistoryEntry) {
+        guard !isRecording else { return }
+        settings.targetAddress = entry.target
+        AppLog.log("re-sending history prompt to \(entry.target)")
+        Task { await runTurn(entry.prompt) }
     }
 
     func approvePending() { Task { await answerPending(approved: true) } }
@@ -735,6 +948,20 @@ final class AppState: ObservableObject {
         guard let ask = pendingAsk, !answerInFlight else { return }
         answerInFlight = true
         defer { answerInFlight = false }
+        // Re-verify before sending keys: if the user answered at the
+        // terminal meanwhile, these keys would land in the agent's prompt.
+        // An adopted ask has a synthetic id and no doc, so a missing doc
+        // falls back to the blocked check alone.
+        guard let info = await hc.info(ask.address), info.state == "blocked" else {
+            AppLog.log("answer dropped: \(ask.address) no longer blocked")
+            if pendingAsk?.id == ask.id { status = "That prompt has changed — answer it again" }
+            return
+        }
+        if let current = await hc.publishedAsk(ask.address), !current.id.isEmpty, current.id != ask.id {
+            AppLog.log("answer dropped: ask changed on \(ask.address)")
+            if pendingAsk?.id == ask.id { status = "That prompt has changed — answer it again" }
+            return
+        }
         let generation = turnGeneration
         let keys = approved ? (ask.harness == "claude" ? ["1"] : ["enter"]) : ["escape"]
         do {
@@ -840,6 +1067,7 @@ final class AppState: ObservableObject {
                     AppLog.log("spoke: \(sentence.prefix(60))")
                 } catch {
                     AppLog.log("tts failed: \(error)")
+                    self.status = "TTS error: \(error)"
                 }
             }
             self.speaking = false

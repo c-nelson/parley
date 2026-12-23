@@ -146,7 +146,9 @@ private struct MenuContent: View {
             Divider()
             talkingTo
             lastExchange
+            historySection
             accessibilityWarning
+            inputMonitoringWarning
             Divider()
             footer
         }
@@ -410,6 +412,67 @@ private struct MenuContent: View {
     }
 
     @ViewBuilder
+    private var historySection: some View {
+        if !state.history.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                SectionHeader("History")
+                ForEach(state.history.prefix(5)) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(entry.target)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("Re-hear") { state.rehear(entry) }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 10))
+                            Button("Re-send") { state.resend(entry) }
+                                .buttonStyle(.borderless)
+                                .font(.system(size: 10))
+                        }
+                        Text("You: \(entry.prompt)")
+                            .font(.system(size: 11))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !entry.reply.isEmpty {
+                            Text(entry.reply)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 1)
+        }
+    }
+
+    @ViewBuilder
+    private var inputMonitoringWarning: some View {
+        if !state.hotkeys.inputMonitoringGranted {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                Text("Escape cancel needs Input Monitoring")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Grant") {
+                    HotKeyMonitor.openInputMonitoringSettings()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10.5, weight: .medium))
+            }
+        }
+    }
+
+    @ViewBuilder
     private var accessibilityWarning: some View {
         if !state.hotkeys.isTrusted && state.settings.hotkeyIsModifierKey {
             HStack(spacing: 7) {
@@ -649,26 +712,29 @@ private struct VoiceTab: View {
         guard !id.isEmpty else { return }
         Task {
             do {
-                try await SpeechClient(baseURL: settings.speechBaseURL).deleteVoice(id: id, model: settings.ttsModel)
+                try await SpeechClient(baseURL: settings.ttsBaseURL).deleteVoice(id: id, model: settings.ttsModel)
                 settings.ttsVoice = ""
             } catch {
                 AppLog.log("delete voice \(id) failed: \(error)")
             }
-            await catalog.loadVoices(baseURL: settings.speechBaseURL, model: settings.ttsModel)
+            await catalog.loadVoices(baseURL: settings.ttsBaseURL, model: settings.ttsModel)
         }
     }
 
     var body: some View {
         Form {
-            Section("Speech server") {
-                TextField("Speech server URL", text: $settings.speechURL)
+            Section("Speech servers") {
+                TextField("Transcription server URL", text: $settings.asrURL)
                     .textContentType(.URL)
                 HStack(spacing: 8) {
                     Button("Test") {
-                        Task { await catalog.test(baseURL: settings.speechBaseURL) }
+                        Task { await catalog.test(baseURL: settings.asrBaseURL) }
                     }
                     Button("Refresh models") {
-                        Task { await catalog.load(baseURL: settings.speechBaseURL, force: true) }
+                        Task {
+                            await catalog.load(baseURL: settings.asrBaseURL, force: true)
+                            await catalog.load(baseURL: settings.ttsBaseURL, force: true)
+                        }
                     }
                     if catalog.isLoading {
                         ProgressView().controlSize(.small)
@@ -682,7 +748,17 @@ private struct VoiceTab: View {
                             .truncationMode(.middle)
                     }
                 }
-                Text("Any OpenAI-compatible speech server works: /v1/audio/transcriptions, /v1/audio/speech and /v1/models.")
+                TextField("Synthesis server URL", text: $settings.ttsURL)
+                    .textContentType(.URL)
+                HStack(spacing: 8) {
+                    Button("Test") {
+                        Task { await catalog.test(baseURL: settings.ttsBaseURL) }
+                    }
+                }
+                TextField("Transcription language", text: $settings.asrLanguage, prompt: Text("en"))
+                TextField("Transcription prompt", text: $settings.asrPrompt, prompt: Text("e.g. Names and terms to expect"), axis: .vertical)
+                    .lineLimit(1...3)
+                Text("Any OpenAI-compatible speech server works: /v1/audio/transcriptions, /v1/audio/speech and /v1/models. Transcription and synthesis may live on different servers.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -748,7 +824,7 @@ private struct VoiceTab: View {
                 HStack(spacing: 8) {
                     Button("Preview voice") {
                         preview.play(
-                            baseURL: settings.speechBaseURL,
+                            baseURL: settings.ttsBaseURL,
                             options: SpeechClient.VoiceOptions(
                                 model: settings.ttsModel,
                                 voice: settings.ttsVoice,
@@ -784,7 +860,7 @@ private struct VoiceTab: View {
                     HStack(spacing: 8) {
                         Button(designer.draft == nil ? "Generate" : "Generate another") {
                             designer.generate(
-                                baseURL: settings.speechBaseURL, model: settings.ttsModel,
+                                baseURL: settings.ttsBaseURL, model: settings.ttsModel,
                                 description: settings.ttsInstructions
                             )
                         }
@@ -798,8 +874,8 @@ private struct VoiceTab: View {
                             TextField("Name", text: $designer.name, prompt: Text("e.g. calm-narrator"))
                             Button("Save voice") {
                                 Task {
-                                    if let id = await designer.save(baseURL: settings.speechBaseURL, model: settings.ttsModel) {
-                                        await catalog.loadVoices(baseURL: settings.speechBaseURL, model: settings.ttsModel)
+                                    if let id = await designer.save(baseURL: settings.ttsBaseURL, model: settings.ttsModel) {
+                                        await catalog.loadVoices(baseURL: settings.ttsBaseURL, model: settings.ttsModel)
                                         settings.ttsVoice = id
                                     }
                                 }
@@ -823,17 +899,21 @@ private struct VoiceTab: View {
         }
         .formStyle(.grouped)
         .task {
-            await catalog.load(baseURL: settings.speechBaseURL)
-            await catalog.loadVoices(baseURL: settings.speechBaseURL, model: settings.ttsModel)
+            await catalog.load(baseURL: settings.asrBaseURL)
+            await catalog.load(baseURL: settings.ttsBaseURL)
+            await catalog.loadVoices(baseURL: settings.ttsBaseURL, model: settings.ttsModel)
         }
-        .onChange(of: settings.speechURL) { _, _ in
+        .onChange(of: settings.asrURL) { _, _ in
+            Task { await catalog.load(baseURL: settings.asrBaseURL, force: true) }
+        }
+        .onChange(of: settings.ttsURL) { _, _ in
             Task {
-                await catalog.load(baseURL: settings.speechBaseURL, force: true)
-                await catalog.loadVoices(baseURL: settings.speechBaseURL, model: settings.ttsModel)
+                await catalog.load(baseURL: settings.ttsBaseURL, force: true)
+                await catalog.loadVoices(baseURL: settings.ttsBaseURL, model: settings.ttsModel)
             }
         }
         .onChange(of: settings.ttsModel) { _, _ in
-            Task { await catalog.loadVoices(baseURL: settings.speechBaseURL, model: settings.ttsModel) }
+            Task { await catalog.loadVoices(baseURL: settings.ttsBaseURL, model: settings.ttsModel) }
         }
         .onDisappear { preview.stop() }
     }

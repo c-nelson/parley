@@ -272,6 +272,39 @@ struct HcClient {
         )
     }
 
+    /// A question an agent is blocked on, published by its hook as the
+    /// herdr-core document `parley-question-<terminal>` on its machine.
+    /// Live only while the terminal's status is `blocked` with kind
+    /// `question`.
+    struct PublishedQuestion {
+        let version: Int
+        let id: String
+        let harness: String
+        let question: String
+        let options: [(label: String, description: String)]
+        let updatedMs: Int
+    }
+
+    func publishedQuestion(_ address: String) async -> PublishedQuestion? {
+        let (machine, terminal) = Self.split(address)
+        var params: [String: Any] = ["name": "parley-question-\(terminal)"]
+        if let machine { params["on"] = machine }
+        guard let result = try? await rpc("doc.get", params) as? [String: Any] else { return nil }
+        let value = result["value"] as? [String: Any]
+        let rawOptions = value?["options"] as? [[String: Any]] ?? []
+        return PublishedQuestion(
+            version: result["version"] as? Int ?? 0,
+            id: value?["id"] as? String ?? "",
+            harness: value?["harness"] as? String ?? "",
+            question: value?["question"] as? String ?? "",
+            options: rawOptions.compactMap { option in
+                guard let label = option["label"] as? String, !label.isEmpty else { return nil }
+                return (label, option["description"] as? String ?? "")
+            },
+            updatedMs: value?["updated_ms"] as? Int ?? 0
+        )
+    }
+
     /// "server/t24" -> ("server", "t24"); "t3" -> (nil, "t3").
     static func split(_ address: String) -> (String?, String) {
         guard let slash = address.firstIndex(of: "/") else { return (nil, address) }
